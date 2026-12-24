@@ -289,7 +289,11 @@ def shave_attention_sink(
     v = audit.sink_direction
     orig_shape = arr.shape
     mat = arr.reshape(-1, orig_shape[-1])
-    proj = np.outer(mat @ v, v)
+    if center:
+        mean = mat.mean(axis=0, keepdims=True)
+        proj = np.outer((mat - mean) @ v, v)
+    else:
+        proj = np.outer(mat @ v, v)
     cleaned = (mat - proj).reshape(orig_shape)
     return _restore_like(cleaned, activations), audit
 

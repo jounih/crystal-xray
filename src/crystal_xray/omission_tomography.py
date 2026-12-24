@@ -301,3 +301,157 @@ def scan_module_list_omission(
     H_single = [_run_omit((i,)) for i in range(n_layers)]
     H_pairs = {pair: _run_omit(pair) for pair in pair_list}
     return audit_omission_commutativity(H0, H_single, H_pairs, rank_r=rank_r, ridge=ridge)
+
+
+@dataclass(frozen=True)
+class HigherOrderSynergyReport:
+    """Exact Mobius body-order conservation and >=3-body synergy audit from <=2-way omissions.
+
+    Generalizes the private-clock vulnerability conservation identity ``sum_i d_i = k * Delta``
+    to arbitrary scalar or vector-valued black-box endpoints ``H(S)`` on ``{0, 1}^N``.
+
+    For any subset-omission function with multilinear Mobius expansion
+    ``H(1) - H(0) = sum_i c_i + sum_{i<j} c_{ij} + sum_{|S|>=3} c_S``, let:
+      - ``Delta_tot = H_0 - H_all`` (total signal carried by all ``N`` components)
+      - ``delta_i = H_0 - H_i`` (single-component omission drop)
+      - ``B_{ij} = H_{ij} - H_i - H_j + H_0`` (2nd-order signed Mobius bond)
+
+    Then the exact ``>=3``-body Mobius residual
+        ``R_ge3 = Delta_tot - sum_i delta_i + sum_{i<j} B_{ij} = sum_{|S|>=3} C(|S|-1, 2) * c_S``
+    vanishes IDENTICALLY for every 1-body and 2-body network (both cooperative AND and
+    redundant Hydra OR circuits) and detects genuine ``>=3``-body synergy with ZERO 3-way passes.
+    """
+
+    n_components: int
+    total_signal_norm: float
+    effective_body_order: float          # <sum_i delta_i, Delta_tot> / ||Delta_tot||^2 (1=add, 2=AND, 0=OR, 3=3-body)
+    single_contributions: np.ndarray     # shape (N,): <delta_i, Delta_tot> / ||Delta_tot||^2 (sums to k_eff)
+    signed_bond_matrix: np.ndarray       # shape (N, N): <B_{ij}, Delta_tot> / ||Delta_tot||^2 (+ = AND, - = Hydra OR)
+    bond_norm_matrix: np.ndarray         # shape (N, N): ||B_{ij}||_F / ||Delta_tot||_F
+    higher_order_residual_ratio: float   # ||R_ge3||_F / ||Delta_tot||_F (0 for all <=2-body, >0 for >=3-body)
+    higher_order_projected: float        # <R_ge3, Delta_tot> / ||Delta_tot||^2
+    has_higher_order_synergy: bool       # True when higher_order_residual_ratio > synergy_tol
+    cooperative_pair_count: int          # Pairs with signed_bond > bond_tol (AND-like synergy)
+    redundant_pair_count: int            # Pairs with signed_bond < -bond_tol (Hydra backup / OR-like)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "n_components": int(self.n_components),
+            "total_signal_norm": float(self.total_signal_norm),
+            "effective_body_order": float(self.effective_body_order),
+            "single_contributions": [float(x) for x in self.single_contributions],
+            "higher_order_residual_ratio": float(self.higher_order_residual_ratio),
+            "higher_order_projected": float(self.higher_order_projected),
+            "has_higher_order_synergy": bool(self.has_higher_order_synergy),
+            "cooperative_pair_count": int(self.cooperative_pair_count),
+            "redundant_pair_count": int(self.redundant_pair_count),
+        }
+
+
+def audit_higher_order_synergy(
+    H0: Any,
+    H_all: Any,
+    H_single: Sequence[Any],
+    H_pairs: Dict[Tuple[int, int], Any],
+    *,
+    synergy_tol: float = 1e-6,
+    bond_tol: float = 1e-6,
+    eps: float = 1e-12,
+) -> HigherOrderSynergyReport:
+    """Detect >=3-body synergy and separate cooperative AND vs Hydra backup using ONLY <=2-way omissions.
+
+    Parameters
+    ----------
+    H0:
+        Baseline endpoint (scalar float or arbitrary NumPy array) with all ``N`` components active.
+    H_all:
+        Endpoint with all ``N`` components omitted simultaneously.
+    H_single:
+        Sequence of length ``N``, where ``H_single[i]`` omits component ``i``.
+    H_pairs:
+        Complete mapping ``(i, j) -> H_{ij}`` for all ``N * (N - 1) / 2`` pairs ``0 <= i < j < N``.
+    synergy_tol:
+        Threshold on ``||R_ge3||_F / ||Delta_tot||_F`` to flag genuine ``>=3``-body synergy.
+    bond_tol:
+        Threshold on normalized signed bond entries to count cooperative (+) vs redundant (-) pairs.
+    """
+    h0 = np.asarray(H0, dtype=np.float64)
+    h_all = np.asarray(H_all, dtype=np.float64)
+    if h_all.shape != h0.shape:
+        raise ValueError(f"H_all shape {h_all.shape} does not match H0 shape {h0.shape}.")
+    n_comp = len(H_single)
+    if n_comp < 2:
+        raise ValueError("Need at least 2 components for higher-order synergy tomography.")
+
+    singles = [np.asarray(h, dtype=np.float64) for h in H_single]
+    for idx, hs in enumerate(singles):
+        if hs.shape != h0.shape:
+            raise ValueError(f"H_single[{idx}] shape {hs.shape} does not match H0 shape {h0.shape}.")
+
+    expected_pairs = n_comp * (n_comp - 1) // 2
+    norm_pairs: Dict[Tuple[int, int], np.ndarray] = {}
+    for (raw_i, raw_j), h_raw in H_pairs.items():
+        if raw_i == raw_j:
+            raise ValueError(f"Invalid diagonal pair ({raw_i}, {raw_j}).")
+        i, j = (int(raw_i), int(raw_j)) if raw_i < raw_j else (int(raw_j), int(raw_i))
+        if not (0 <= i < j < n_comp):
+            raise ValueError(f"Pair ({i}, {j}) out of range for n_components={n_comp}.")
+        arr = np.asarray(h_raw, dtype=np.float64)
+        if arr.shape != h0.shape:
+            raise ValueError(f"H_pairs[({i}, {j})] shape {arr.shape} does not match H0 shape {h0.shape}.")
+        norm_pairs[(i, j)] = arr
+    if len(norm_pairs) != expected_pairs:
+        raise ValueError(
+            f"audit_higher_order_synergy requires all {expected_pairs} pairs for exact Mobius closure, "
+            f"got {len(norm_pairs)}."
+        )
+
+    delta_tot = h0 - h_all
+    tot_sq = float(np.sum(delta_tot * delta_tot))
+    tot_norm = float(np.sqrt(tot_sq))
+    denom_sq = max(tot_sq, float(eps) ** 2)
+    denom_norm = max(tot_norm, float(eps))
+
+    deltas = [h0 - hs for hs in singles]
+    s1_vec = np.zeros_like(delta_tot, dtype=np.float64)
+    single_contrib = np.zeros(n_comp, dtype=np.float64)
+    for i, di in enumerate(deltas):
+        s1_vec += di
+        single_contrib[i] = float(np.sum(di * delta_tot) / denom_sq)
+
+    s2_vec = np.zeros_like(delta_tot, dtype=np.float64)
+    signed_bonds = np.zeros((n_comp, n_comp), dtype=np.float64)
+    bond_norms = np.zeros((n_comp, n_comp), dtype=np.float64)
+    coop_cnt = 0
+    red_cnt = 0
+    for i in range(n_comp):
+        for j in range(i + 1, n_comp):
+            b_ij = norm_pairs[(i, j)] - singles[i] - singles[j] + h0
+            s2_vec += b_ij
+            signed_val = float(np.sum(b_ij * delta_tot) / denom_sq)
+            norm_val = float(np.linalg.norm(b_ij) / denom_norm)
+            signed_bonds[i, j] = signed_bonds[j, i] = signed_val
+            bond_norms[i, j] = bond_norms[j, i] = norm_val
+            if signed_val > float(bond_tol):
+                coop_cnt += 1
+            elif signed_val < -float(bond_tol):
+                red_cnt += 1
+
+    r_ge3_vec = delta_tot - s1_vec + s2_vec
+    r_ge3_ratio = float(np.linalg.norm(r_ge3_vec) / denom_norm)
+    r_ge3_proj = float(np.sum(r_ge3_vec * delta_tot) / denom_sq)
+    k_eff = float(np.sum(single_contrib))
+
+    return HigherOrderSynergyReport(
+        n_components=n_comp,
+        total_signal_norm=tot_norm,
+        effective_body_order=k_eff,
+        single_contributions=single_contrib,
+        signed_bond_matrix=signed_bonds,
+        bond_norm_matrix=bond_norms,
+        higher_order_residual_ratio=r_ge3_ratio,
+        higher_order_projected=r_ge3_proj,
+        has_higher_order_synergy=bool(r_ge3_ratio > float(synergy_tol)),
+        cooperative_pair_count=coop_cnt,
+        redundant_pair_count=red_cnt,
+    )

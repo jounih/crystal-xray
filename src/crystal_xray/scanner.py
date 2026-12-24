@@ -461,16 +461,38 @@ def xray_model(
         model_name: Display label for the report.
     """
     named = dict(model.named_modules())
-    target_layers = list(layers) if layers is not None else discover_transformer_layers(model)
-    if not target_layers:
+    discovered_layers = discover_transformer_layers(model)
+    discovered_idx = {name: i for i, name in enumerate(discovered_layers)}
+    all_target_layers = list(layers) if layers is not None else list(discovered_layers)
+    if not all_target_layers:
         raise ValueError("No scannable layers found in model; pass explicit layers=[...]")
-    for ln in target_layers:
+    for ln in all_target_layers:
         if ln not in named:
             raise KeyError(f"Layer {ln!r} not found in model")
 
-    if max_layers is not None and len(target_layers) > int(max_layers):
-        pick = np.linspace(0, len(target_layers) - 1, int(max_layers), dtype=np.int64)
-        target_layers = [target_layers[i] for i in pick]
+    # Preserve each layer's true original index in the model before optional max_layers subsampling.
+    all_target_entries: List[Tuple[int, str]] = [
+        (discovered_idx.get(ln, i), ln) for i, ln in enumerate(all_target_layers)
+    ]
+
+    if max_layers is not None:
+        max_l = int(max_layers)
+        if max_l < 1:
+            raise ValueError("max_layers must be >= 1")
+        if len(all_target_entries) > max_l:
+            pick = np.linspace(0, len(all_target_entries) - 1, max_l, dtype=np.int64)
+            seen_idx: set[int] = set()
+            target_entries: List[Tuple[int, str]] = []
+            for p_i in pick.tolist():
+                if p_i not in seen_idx:
+                    seen_idx.add(p_i)
+                    target_entries.append(all_target_entries[p_i])
+        else:
+            target_entries = all_target_entries
+    else:
+        target_entries = all_target_entries
+
+    target_layers = [ln for _, ln in target_entries]
 
     m_name = model_name or getattr(getattr(model, "config", None), "_name_or_path", None) or type(model).__name__
 
@@ -478,6 +500,16 @@ def xray_model(
     model.eval()
     captured_acts: Dict[str, np.ndarray] = {}
     captured_attns: Dict[str, np.ndarray] = {}
+
+    def _collect_attentions(out_obj: Any) -> None:
+        attns = getattr(out_obj, "attentions", None)
+        if attns is None or not isinstance(attns, (tuple, list)):
+            return
+        for orig_idx, ln in target_entries:
+            if 0 <= orig_idx < len(attns):
+                a_t = attns[orig_idx]
+                if isinstance(a_t, Tensor):
+                    captured_attns[ln] = a_t.detach().to(device="cpu", dtype=torch.float32).numpy()
 
     def _cap_and_store(name: str, tensor: Tensor) -> None:
         arr = tensor.detach().to(device="cpu", dtype=torch.float32).numpy()
@@ -511,13 +543,7 @@ def xray_model(
                     _cap_and_store(ln, holder[0])
 
                 if capture_attention and idx == 0:
-                    attns = getattr(out, "attentions", None)
-                    if attns is not None and isinstance(attns, (tuple, list)):
-                        for a_idx, a_t in enumerate(attns):
-                            if isinstance(a_t, Tensor) and a_idx < len(target_layers):
-                                captured_attns[target_layers[a_idx]] = (
-                                    a_t.detach().to(device="cpu", dtype=torch.float32).numpy()
-                                )
+                    _collect_attentions(out)
         else:
             # Fast single forward pass with hooks on all target layers
             handles: List[Any] = []
@@ -538,15 +564,7 @@ def xray_model(
                     h.remove()
 
             if capture_attention:
-                attns = getattr(out, "attentions", None)
-                if attns is not None and isinstance(attns, (tuple, list)):
-                    # Map attention outputs cleanly onto scanned layers
-                    for a_idx, a_t in enumerate(attns):
-                        if isinstance(a_t, Tensor):
-                            key = target_layers[a_idx] if a_idx < len(target_layers) else f"attn_{a_idx}"
-                            captured_attns[key] = (
-                                a_t.detach().to(device="cpu", dtype=torch.float32).numpy()
-                            )
+                _collect_attentions(out)
     finally:
         if was_training:
             model.train()
